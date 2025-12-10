@@ -1,245 +1,358 @@
 // ============================================================
 // File: src/core/scoring.ts
-// Purpose: Clear matched cells and return points gained
-// ------------------------------------------------------------
-// Accepts EITHER a list of {r,c} cells OR a boolean mask.
-// Sets cleared cells to -1 and returns points based on rules.
-// Strict-mode safe.
-//
-// SCORING OVERVIEW (user-editable: see USER_SCORING below)
-// - Base points per cleared cell (default 10).
-// - Optional bonus for EXACTLY N cells in a match (e.g., 4 => +5).
-// - Optional bonus for AT LEAST N cells in a match (e.g., 5+ => +15).
-//
-// HOW BONUSES ARE APPLIED
-// - If you pass "groups" (CellRC[][]), each group is scored separately:
-//     group_points = perCell * groupSize
-//                   + exactBonus[groupSize] (if any)
-//                   + best atLeastBonus where groupSize >= threshold (if any)
-//   Total score is the sum over all groups.
-// - If you do NOT pass "groups", scoring is based on the TOTAL cleared count:
-//     total_points = perCell * totalCleared
-//                    + exactBonus[totalCleared] (if any)
-//                    + best atLeastBonus where totalCleared >= threshold (if any)
-//
-// NON-PROGRAMMER QUICK EDIT
-// - Change numbers in USER_SCORING below. Examples:
-//     perCell: 10
-//     bonuses.exact: { "3": 0, "4": 5, "5": 15 }   // exactly 3/4/5
-//     bonuses.atLeast: { "6": 25 }                 // 6 or more
-//
-// BACKWARD COMPATIBILITY
-// - Calling clearAndScore(board, cellsOrMask) behaves as before
-//   (10 points per cleared cell) unless you change USER_SCORING.
-// - Optional third arg can pass { groups, scoring } if desired.
-//
+// Purpose:
+//   - Classic-style Bejeweled 2 scoring & special gems.
+//   - Clear matched cells using mask logic.
+//   - Create Power Gems (4-in-a-row only) and Hypercubes (5-in-a-row).
+//   - Ensure newly created specials do NOT explode immediately.
+//   - Expand clears for existing Power Gems / Hypercubes.
+//   - Return base points earned for this pass.
 // ============================================================
 
 import type { Board } from "./grid";
 import type { CellRC } from "./match";
+import {
+  baseColor as getBaseColor,
+  isPowerGem,
+  isHypercube,
+  FLAG_POWER,
+  FLAG_HYPERCUBE
+} from "./cell";
 
-// -------------------------
-// USER-TUNABLE SCORING TYPES
-// -------------------------
+const DEBUG_SPECIALS = true;
 
-export type ScoringBonuses = {
-  // Bonus when the group size (or total cleared if no groups) is EXACTLY N
-  // Example: { "4": 5, "5": 15 }
-  exact?: Record<string, number>;
-  // Bonus when the size is AT LEAST N.
-  // If multiple thresholds apply, the highest threshold's bonus is used.
-  // Example: { "6": 25 } means 6 or more gives +25.
-  atLeast?: Record<string, number>;
-};
+// ------------------------------------------------------------
+// User-visible scoring config (for HUD summary)
+// ------------------------------------------------------------
 
-export type ScoringConfig = {
-  perCell: number;
-  bonuses?: ScoringBonuses;
-};
-
-// Configurable scoring rules (edit this to change game scoring).
-// - perCell: base points per cleared cell (default 10).
-// - bonuses: optional exact/at-least bonuses as described above.
-export const USER_SCORING: ScoringConfig = {
+export const USER_SCORING = {
   perCell: 10,
   bonuses: {
-    exact: { "3": 0, "4": 5, "5": 15 },
-    atLeast: { "6": 25 }
+    exact: { 4: 0, 5: 0 },
+    atLeast: {}
   }
 };
 
-// Optional advanced arg to pass groups and/or override scoring.
-export type ClearAndScoreOptions = {
-  // If provided, each inner array represents one matched group (e.g., a 3-match).
-  groups?: CellRC[][];
-  // If provided, overrides USER_SCORING for this call only.
-  scoring?: ScoringConfig;
-};
+// ------------------------------------------------------------
+// Helpers
+// ------------------------------------------------------------
 
-// -------------------------
-// FUNCTIONAL HELPERS
-// -------------------------
-
-// Type guard: distinguish CellRC[] vs boolean[][]
-function isMask(arg: CellRC[] | boolean[][]): arg is boolean[][] {
-  return Array.isArray(arg) && Array.isArray((arg as any)[0]);
-}
-
-function dedupeCells(cells: CellRC[]): CellRC[] {
-  const seen = new Set<string>();
-  const out: CellRC[] = [];
-  for (const cell of cells) {
-    if (!cell) continue;
-    const r = (cell as any).r as number;
-    const c = (cell as any).c as number;
-    if (!Number.isInteger(r) || !Number.isInteger(c)) continue;
-    const k = r + "," + c;
-    if (!seen.has(k)) {
-      seen.add(k);
-      out.push({ r, c });
-    }
-  }
-  return out;
-}
-
-function cellsFromMask(board: Board, mask: boolean[][]): CellRC[] {
-  const out: CellRC[] = [];
+function dims(board: Board) {
   const rows = board.length;
-  for (let r = 0; r < rows; r++) {
-    const mr = mask[r];
-    const br = board[r];
-    if (!mr || !br) continue;
-    const cols = Math.min(mr.length, br.length);
-    for (let c = 0; c < cols; c++) {
-      if (mr[c] === true) out.push({ r, c });
-    }
-  }
+  const cols = rows > 0 ? (board[0] ? board[0]!.length : 0) : 0;
+  return { rows, cols };
+}
+
+function makeMask(rows: number, cols: number): boolean[][] {
+  const out: boolean[][] = new Array(rows);
+  for (let r = 0; r < rows; r++) out[r] = new Array(cols).fill(false);
   return out;
 }
 
-function toNumberKeys(obj?: Record<string, number>): number[] {
-  if (!obj) return [];
-  const out: number[] = [];
-  for (const k of Object.keys(obj)) {
-    const n = Number(k);
-    if (Number.isFinite(n)) out.push(n);
-  }
-  return out.sort((a, b) => a - b);
+function inBounds(board: Board, r: number, c: number): boolean {
+  const { rows, cols } = dims(board);
+  return r >= 0 && r < rows && c >= 0 && c < cols;
 }
 
-// -------------------------
-// SCORING IMPLEMENTATION
-// -------------------------
+function buildBaseMask(board: Board, matches: CellRC[]): boolean[][] {
+  const { rows, cols } = dims(board);
+  const mask = makeMask(rows, cols);
+  for (const cell of matches) {
+    if (inBounds(board, cell.r, cell.c)) mask[cell.r]![cell.c] = true;
+  }
+  return mask;
+}
 
-// Compute bonus points for a given size using the provided bonuses config.
+// ------------------------------------------------------------
+// Run detection (3/4/5 runs for power & hypercube)
+// ------------------------------------------------------------
 
-function computeBonus(size: number, bonuses?: ScoringBonuses): number {
-  if (!bonuses) return 0;
+type Run = {
+  kind: "H" | "V";
+  color: number;
+  row: number;
+  col: number;
+  start: number;
+  len: number;
+};
 
-  let total = 0;
+function findAllRuns(board: Board): Run[] {
+  const { rows, cols } = dims(board);
+  const runs: Run[] = [];
 
-  // Exact match bonus (e.g., exactly 4 gives +5)
-  if (bonuses.exact) {
-    const exactVal = bonuses.exact[String(size)];
-    if (typeof exactVal === "number") total += exactVal;
+  // Horizontal
+  for (let r = 0; r < rows; r++) {
+    let c = 0;
+    while (c < cols) {
+      const v = board[r]?.[c];
+      if (typeof v !== "number" || v < 0) {
+        c++;
+        continue;
+      }
+      const color = getBaseColor(v);
+      let start = c;
+      c++;
+      while (c < cols && typeof board[r]?.[c] === "number" &&
+             getBaseColor(board[r]![c]!) === color) {
+        c++;
+      }
+      const len = c - start;
+      if (len >= 3)
+        runs.push({ kind: "H", color, row: r, col: -1, start, len });
+    }
   }
 
-  // At-least bonus (use the highest threshold that applies)
-  if (bonuses.atLeast) {
-    const thresholds = toNumberKeys(bonuses.atLeast);
-    let best = 0;
-    for (const t of thresholds) {
-      if (size >= t) {
-        const val = bonuses.atLeast[String(t)];
-        if (typeof val === "number") best = val;
+  // Vertical
+  for (let c = 0; c < cols; c++) {
+    let r = 0;
+    while (r < rows) {
+      const v = board[r]?.[c];
+      if (typeof v !== "number" || v < 0) {
+        r++;
+        continue;
+      }
+      const color = getBaseColor(v);
+      let start = r;
+      r++;
+      while (r < rows && typeof board[r]?.[c] === "number" &&
+             getBaseColor(board[r]![c]!) === color) {
+        r++;
+      }
+      const len = r - start;
+      if (len >= 3)
+        runs.push({ kind: "V", color, row: -1, col: c, start, len });
+    }
+  }
+
+  return runs;
+}
+
+// ------------------------------------------------------------
+// Special-gem selection
+// Uses optional `preferred` cell to override where to place the gem.
+// ------------------------------------------------------------
+
+type SpecialGem = { r: number; c: number; type: "power" | "hypercube" };
+
+function pickSpecialGem(
+  board: Board,
+  mask: boolean[][],
+  preferred: CellRC | null
+): SpecialGem | null {
+  const runs = findAllRuns(board);
+
+  if (runs.length === 0) return null;
+
+  // Helper
+  const isMatched = (r: number, c: number) =>
+    inBounds(board, r, c) && mask[r]![c] === true;
+
+  // If player moved a gem into place, we will prefer that cell
+  // *AS LONG AS it is part of a suitable run*.
+
+  // ------------------------------
+  // 1) Hypercube = 5+ run
+  // ------------------------------
+  for (const run of runs) {
+    if (run.len >= 5) {
+      let r, c;
+
+      if (preferred) {
+        if (run.kind === "H" &&
+            preferred.r === run.row &&
+            preferred.c >= run.start &&
+            preferred.c < run.start + run.len &&
+            isMatched(preferred.r, preferred.c)) {
+          r = preferred.r;
+          c = preferred.c;
+        } else if (run.kind === "V" &&
+                   preferred.c === run.col &&
+                   preferred.r >= run.start &&
+                   preferred.r < run.start + run.len &&
+                   isMatched(preferred.r, preferred.c)) {
+          r = preferred.r;
+          c = preferred.c;
+        } else {
+          // fallback: center of run
+          if (run.kind === "H") {
+            r = run.row;
+            c = run.start + Math.floor((run.len - 1) / 2);
+          } else {
+            c = run.col;
+            r = run.start + Math.floor((run.len - 1) / 2);
+          }
+        }
       } else {
-        break;
+        // no preferred at all → center of run
+        if (run.kind === "H") {
+          r = run.row;
+          c = run.start + Math.floor((run.len - 1) / 2);
+        } else {
+          c = run.col;
+          r = run.start + Math.floor((run.len - 1) / 2);
+        }
+      }
+
+      if (isMatched(r, c)) {
+        if (DEBUG_SPECIALS) console.log("SPECIAL: HYPERCUBE @", { r, c });
+        return { r, c, type: "hypercube" };
       }
     }
-    total += best;
   }
 
-  return total;
-}
+  // -----------------------------------
+  // 2) Power Gem = 4-in-a-row (ONLY)
+  // -----------------------------------
+  for (const run of runs) {
+    if (run.len === 4) {
+      let r, c;
 
-// -------------------------
-// BOARD MODIFICATION
-// -------------------------
+      if (preferred) {
+        if (run.kind === "H" &&
+            preferred.r === run.row &&
+            preferred.c >= run.start &&
+            preferred.c < run.start + run.len &&
+            isMatched(preferred.r, preferred.c)) {
+          r = preferred.r;
+          c = preferred.c;
+        } else if (run.kind === "V" &&
+                   preferred.c === run.col &&
+                   preferred.r >= run.start &&
+                   preferred.r < run.start + run.len &&
+                   isMatched(preferred.r, preferred.c)) {
+          r = preferred.r;
+          c = preferred.c;
+        } else {
+          // fall back: run.start + 1
+          if (run.kind === "H") {
+            r = run.row;
+            c = run.start + 1;
+          } else {
+            c = run.col;
+            r = run.start + 1;
+          }
+        }
+      } else {
+        // no preferred → run.start + 1
+        if (run.kind === "H") {
+          r = run.row;
+          c = run.start + 1;
+        } else {
+          c = run.col;
+          r = run.start + 1;
+        }
+      }
 
-// Clear the specified cells (set to -1) and return how many were cleared.
-// Ignores out-of-bounds and already-empty cells.
-// Note: does NOT dedupe; call dedupeCells() first if needed.
-
-function countAndClear(board: Board, targets: CellRC[]): number {
-  let cleared = 0;
-  for (const t of targets) {
-    if (!t) continue;
-    const r = t.r;
-    const c = t.c;
-    if (!Number.isInteger(r) || !Number.isInteger(c)) continue;
-    if (r < 0 || c < 0) continue;
-    if (r >= board.length) continue;
-    const row = board[r];
-    if (!row) continue;
-    if (c >= row.length) continue;
-
-    const val = row[c];
-    // treat non-numbers as empty; only clear if not already empty (-1)
-    if (typeof val !== "number") continue;
-    if (val !== -1) {
-      row[c] = -1;
-      cleared++;
+      if (isMatched(r, c)) {
+        if (DEBUG_SPECIALS) console.log("SPECIAL: POWER @", { r, c });
+        return { r, c, type: "power" };
+      }
     }
   }
+
+  return null;
+}
+
+// ------------------------------------------------------------
+// Apply special (write it to board)
+// ------------------------------------------------------------
+
+function applySpecialCreation(board: Board, mask: boolean[][], special: SpecialGem | null) {
+  if (!special) return;
+
+  const { r, c, type } = special;
+  if (!inBounds(board, r, c)) return;
+
+  const v = board[r]![c];
+  if (typeof v !== "number" || v < 0) return;
+
+  const color = getBaseColor(v);
+  mask[r]![c] = false; // prevent immediate clearing
+
+  board[r]![c] =
+    type === "power" ? (color | FLAG_POWER) : (color | FLAG_HYPERCUBE);
+}
+
+// ------------------------------------------------------------
+// Power Gem (3x3) and Hypercube expansion
+// ------------------------------------------------------------
+
+function expandForPowerGems(board: Board, mask: boolean[][]) {
+  const { rows, cols } = dims(board);
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      if (mask[r]![c] && isPowerGem(board[r]![c]!)) {
+        for (let dr = -1; dr <= 1; dr++)
+          for (let dc = -1; dc <= 1; dc++)
+            if (inBounds(board, r + dr, c + dc))
+              mask[r + dr]![c + dc] = true;
+      }
+    }
+  }
+}
+
+function expandForHypercubes(board: Board, mask: boolean[][]) {
+  const { rows, cols } = dims(board);
+  const wipe: number[] = [];
+
+  // Which hypercubes are being cleared?
+  for (let r = 0; r < rows; r++)
+    for (let c = 0; c < cols; c++)
+      if (mask[r]![c] && isHypercube(board[r]![c]!)) {
+        const color = getBaseColor(board[r]![c]!);
+        if (!wipe.includes(color)) wipe.push(color);
+      }
+
+  if (wipe.length === 0) return;
+
+  // Wipe all gems of those colors
+  for (let r = 0; r < rows; r++)
+    for (let c = 0; c < cols; c++) {
+      const v = board[r]![c];
+      if (typeof v === "number" && v >= 0 &&
+          wipe.includes(getBaseColor(v))) {
+        mask[r]![c] = true;
+      }
+    }
+}
+
+// ------------------------------------------------------------
+// Apply clear
+// ------------------------------------------------------------
+
+function applyClearMask(board: Board, mask: boolean[][]): number {
+  const { rows, cols } = dims(board);
+  let cleared = 0;
+
+  for (let r = 0; r < rows; r++)
+    for (let c = 0; c < cols; c++)
+      if (mask[r]![c] && typeof board[r]![c] === "number" && board[r]![c]! >= 0) {
+        board[r]![c] = -1;
+        cleared++;
+      }
+
   return cleared;
 }
 
-// -------------------------
-// Public API (exports)
-// -------------------------
+// ------------------------------------------------------------
+// PUBLIC — clear + score + special gem placement
+// ------------------------------------------------------------
 
-// Overloads
-export function clearAndScore(board: Board, cells: CellRC[]): number;
-export function clearAndScore(board: Board, mask: boolean[][]): number;
-// Backward-compatible overload plus options for groups/scoring
 export function clearAndScore(
   board: Board,
-  arg: CellRC[] | boolean[][],
-  opts?: ClearAndScoreOptions
-): number;
-
-// Impl
-export function clearAndScore(
-  board: Board,
-  arg: CellRC[] | boolean[][],
-  opts?: ClearAndScoreOptions
+  matches: CellRC[],
+  preferred: CellRC | null = null
 ): number {
-  const targets = isMask(arg) ? cellsFromMask(board, arg) : dedupeCells(arg);
+  if (!matches.length) return 0;
 
-  // Clear and count how many cells became -1 this call.
-  // Note: we clear once; scoring is computed from sizes (groups or total) below.
-  const cleared = countAndClear(board, targets);
+  const mask = buildBaseMask(board, matches);
 
-  // Select scoring rules (user global by default; per-call override optional).
-  const rules = opts?.scoring ?? USER_SCORING;
-  const perCell = Number.isFinite(rules.perCell) ? rules.perCell : 10;
+  const special = pickSpecialGem(board, mask, preferred);
+  applySpecialCreation(board, mask, special);
 
-  // If groups were supplied, compute per-group bonuses. Otherwise, score by total.
-  if (opts?.groups && Array.isArray(opts.groups) && opts.groups.length > 0) {
-    // Dedupe within each group to avoid counting the same cell twice.
-    let sum = 0;
-    for (const g of opts.groups) {
-      const unique = dedupeCells(Array.isArray(g) ? g : []);
-      const size = unique.length;
-      if (size <= 0) continue;
-      sum += size * perCell;
-      sum += computeBonus(size, rules.bonuses);
-    }
-    return sum;
-  } else {
-    // Total-cleared scoring (legacy-compatible)
-    let score = cleared * perCell;
-    score += computeBonus(cleared, rules.bonuses);
-    return score;
-  }
+  expandForPowerGems(board, mask);
+  expandForHypercubes(board, mask);
+
+  const cleared = applyClearMask(board, mask);
+  return cleared * USER_SCORING.perCell;
 }

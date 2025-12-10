@@ -1,15 +1,14 @@
 console.log("[RockSwap] main.ts loaded");
+
 // ============================================================
 // File: src/main.ts
-// Purpose: Draw the board, active piece, and "next" preview
-// ------------------------------------------------------------
-// Adds optional highlight overlay for matched cells.
+// Purpose: Main game loop + UI wiring for RockSwap
 // ============================================================
 
 import packageInfo from "../package.json";
 
 import { createBoard } from "./core/grid";
-import { findMatches, hasAny } from "./core/match";
+import { findMatches } from "./core/match";
 import { collapse } from "./core/collapse";
 import { refill } from "./core/refill";
 import { trySwap } from "./core/swap";
@@ -18,12 +17,12 @@ import { renderBoard, pickCellAt } from "./systems/renderer";
 import { loadHighScore, maybeUpdateHighScore, clearHighScore } from "./systems/highscore";
 
 // Grab document elements
-const canvas = document.getElementById("board") as HTMLCanvasElement;
-const hud = document.getElementById("hud") as HTMLDivElement;
+const canvas = document.getElementById("board") as HTMLCanvasElement | null;
+const hud = document.getElementById("hud") as HTMLDivElement | null;
 const versionEl = document.getElementById("version") as HTMLSpanElement | null;
 
 if (versionEl) {
-  const updated = new Date(document.lastModified).toISOString().split("T")[0];
+  const updated = new Date(document.lastModified).toISOString(); // full ISO date+time
   versionEl.textContent = ` • Version: ${packageInfo.version} • Updated: ${updated}`;
 }
 
@@ -34,20 +33,25 @@ if (!canvas || !hud || !versionEl) {
 }
 
 const ctx = canvas.getContext("2d");
-if (!ctx) throw new Error("2D canvas context not available");
+if (!ctx) {
+  throw new Error("2D canvas context not available");
+}
 
 // Make sure canvas actually receives pointer events (helps on mobile)
-canvas.style.touchAction = "none"; // prevents browser gestures from swallowing events
-canvas.style.pointerEvents = "auto"; // in case any CSS accidentally disabled it
-canvas.tabIndex = 0; // optional: allow focus if you add keyboard later
+canvas.style.touchAction = "none";
+canvas.style.pointerEvents = "auto";
+canvas.tabIndex = 0;
 
 // ---- Game state ----
-let board = createBoard(); // e.g., size 8x8 filled with random cell types
+let board = createBoard(); // size NxN filled with random cell types
 let score = 0;
 let moves = 0;
 let firstPick: { r: number; c: number } | null = null;
 let isResolving = false; // to prevent input during resolution
 let high = loadHighScore();
+let lastSwapDest: { r: number; c: number } | null = null;
+let gameOver = false;
+let dragStart: { r: number; c: number } | null = null;
 
 // ---- Scoring summary (display only) ----
 function scoringSummary(): string {
@@ -73,7 +77,6 @@ function scoringSummary(): string {
 // ---- HUD helper ----
 function updateHUD() {
   hud.textContent = `Score: ${score} | High: ${high} | Moves: ${moves}`;
-  // Hover tooltip to show scoring rules at a glance
   hud.title = scoringSummary();
 }
 
@@ -85,19 +88,88 @@ function delay(ms: number) {
 function flashMatches(matches: { r: number; c: number }[], durationMs = 220): Promise<void> {
   return new Promise((resolve) => {
     const start = performance.now();
+
     const step = (now: number) => {
       const t = Math.min(1, (now - start) / durationMs);
       // Pulsing alpha from 0.4 to 1.0
       const alpha = 0.4 + 0.6 * Math.sin(t * Math.PI * 3);
-      renderBoard(ctx!, board, { highlight: matches, alpha });
+      renderBoard(ctx, board, { highlight: matches, alpha, gameOver });
       if (t >= 1) {
         resolve();
       } else {
         requestAnimationFrame(step);
       }
     };
+
     requestAnimationFrame(step);
   });
+}
+
+// ---- Game-over detection: does ANY swap create a match? ----
+function cloneBoard(b: number[][]): number[][] {
+  return b.map((row) => row.slice());
+}
+
+function hasAnyValidMove(b: number[][]): boolean {
+  const rows = b.length;
+  const cols = rows > 0 ? (b[0] ? b[0]!.length : 0) : 0;
+
+  for (let r = 0; r < rows; r++) {
+    const row = b[r];
+    if (!row) continue;
+
+    for (let c = 0; c < cols; c++) {
+      const v = row[c];
+      if (typeof v !== "number" || v < 0) continue;
+
+      // Only need to test right and down neighbors to cover all pairs
+      const dirs = [
+        [0, 1],
+        [1, 0]
+      ] as const;
+
+      for (const [dr, dc] of dirs) {
+        const r2 = r + dr;
+        const c2 = c + dc;
+        if (r2 >= rows || c2 >= cols) continue;
+
+        const v2 = b[r2]?.[c2];
+        if (typeof v2 !== "number" || v2 < 0) continue;
+
+        // Work on a copy so we don't disturb the real board
+        const copy = cloneBoard(b);
+        if (trySwap(copy as any, r, c, r2, c2)) {
+          // This swap would create a match → there is still a legal move
+          return true;
+        }
+      }
+    }
+  }
+
+  // No tested swap created a match → no moves left
+  return false;
+}
+
+// ---- Core: swap + resolve helper (used by tap and slide) ----
+async function doSwapAndResolve(a: { r: number; c: number }, b: { r: number; c: number }) {
+  console.log("[input] Attempt swap", { a, b });
+
+  const swapped = trySwap(board, a.r, a.c, b.r, b.c);
+  if (!swapped) {
+    console.log("[input] Swap rejected (no match).");
+    renderBoard(ctx, board, { gameOver });
+    return;
+  }
+
+  moves++;
+  lastSwapDest = { r: b.r, c: b.c }; // the moved-to cell for special gem placement
+  updateHUD();
+
+  try {
+    await resolveBoard();
+  } catch (e) {
+    console.warn("[doSwapAndResolve] resolveBoard failed:", e);
+  }
 }
 
 // ---- Resolve helper: match -> flash -> clear -> collapse -> refill (repeat until stable) ----
@@ -106,6 +178,8 @@ async function resolveBoard() {
   isResolving = true;
 
   let chain = 1; // increases for each cascade pass
+  let preferred = lastSwapDest;
+  lastSwapDest = null;
 
   try {
     let pass = 0;
@@ -120,80 +194,149 @@ async function resolveBoard() {
 
       await flashMatches(matches, 240);
 
-      // base points from clearing
-      const basePoints = clearAndScore(board, matches);
+      // base points from clearing (give preferred only on first pass)
+      const basePoints = clearAndScore(board, matches, preferred);
+      preferred = null; // cascades don't care about the original swap location
 
-      // apply chain multiplier
-      const gained = basePoints * chain;
-      score += gained;
-
-      // update high immediately after score changes
-      const prevHigh = high;
-      high = maybeUpdateHighScore(score);
-
-      console.log(
-        `[resolveBoard] matches=${matches.length}, basePoints=${basePoints}, chain=${chain}, gained=${gained}, ` +
-          (high !== prevHigh ? `NEW HIGH=${high}` : `high=${high}`)
-      );
+      if (basePoints > 0) {
+        score += basePoints * chain;
+        if (score > high) {
+          high = maybeUpdateHighScore(score);
+        }
+      }
 
       collapse(board);
       refill(board);
-      renderBoard(ctx!, board);
 
-      chain += 1; // next cascade is worth more
-      await delay(60);
+      renderBoard(ctx, board, { gameOver });
+
+      chain++;
+      await delay(40); // small pause for cascades
     }
-
-    if (pass >= maxPasses) {
-      console.warn(`[resolveBoard] Hit maxPasses=${maxPasses}. Stopping cascades.`);
-    }
-
-    renderBoard(ctx!, board);
-    updateHUD();
   } catch (e) {
-    console.error("[resolveBoard] error:", e);
+    console.warn("[resolveBoard] error:", e);
   } finally {
     isResolving = false;
-    console.log("[resolveBoard] end (normal)");
+
+    // Determine game-over state
+    gameOver = !hasAnyValidMove(board);
+
+    updateHUD();
+    renderBoard(ctx, board, { gameOver });
+
+    if (gameOver) {
+      hud.textContent += " | No moves – Game Over";
+    }
   }
 }
 
-// ---- Input: tap/click two adjacent cells to attempt a swap ----
-async function handlePick(ev: MouseEvent | PointerEvent | TouchEvent) {
-  console.log("pointerdown fired", { isResolving, firstPick, type: (ev as any).type });
+// ---- Input: tap or slide to attempt a swap ----
 
-  // If we somehow stayed locked, allow a click after watchdog warning
-  if (isResolving) {
-    console.warn("[handlePick] Ignored click: still resolving.");
+// Pointer down: remember where the drag started
+function handlePointerDown(ev: MouseEvent | PointerEvent | TouchEvent) {
+  console.log("pointerdown fired", { isResolving, firstPick, gameOver, type: (ev as any).type });
+
+  if (isResolving || gameOver) {
     return;
   }
 
-  const cell = pickCellAt(board, canvas!, ev);
-  console.log("pickCellAt ->", cell);
-  if (!cell) return;
-
-  if (!firstPick) {
-    firstPick = cell;
-    renderBoard(ctx!, board, { selected: firstPick });
-  } else {
-    const ok = trySwap(board, firstPick.r, firstPick.c, cell.r, cell.c);
-    console.log("trySwap ->", ok);
-    if (ok) {
-      moves += 1;
-      firstPick = null;
-      renderBoard(ctx!, board);
-      await resolveBoard();
-    } else {
-      firstPick = null;
-      renderBoard(ctx!, board);
-    }
+  const picked = pickCellAt(board, canvas!, ev);
+  if (!picked) {
+    console.warn("[handlePointerDown] No cell picked.");
+    dragStart = null;
+    return;
   }
 
-  updateHUD();
+  dragStart = picked;
 }
 
+// Pointer up: decide if this was a tap or a slide, then act
+async function handlePointerUp(ev: MouseEvent | PointerEvent | TouchEvent) {
+  console.log("pointerup fired", { isResolving, firstPick, gameOver, type: (ev as any).type });
+
+  if (isResolving || gameOver) {
+    return;
+  }
+
+  const endCell = pickCellAt(board, canvas!, ev);
+  if (!endCell) {
+    dragStart = null;
+    return;
+  }
+
+  const start = dragStart ?? endCell;
+  dragStart = null;
+
+  const dr = endCell.r - start.r;
+  const dc = endCell.c - start.c;
+  const manhattan = Math.abs(dr) + Math.abs(dc);
+
+  // -------------------------
+  // Case 1: tap (same cell)
+  // -------------------------
+  if (manhattan === 0) {
+    const cell = endCell;
+
+    // No current selection: select this cell
+    if (!firstPick) {
+      firstPick = cell;
+      renderBoard(ctx, board, { selected: cell, gameOver });
+      return;
+    }
+
+    // We already have a selection
+    const a = firstPick;
+    const b = cell;
+
+    // Tapped same cell again -> deselect
+    if (a.r === b.r && a.c === b.c) {
+      firstPick = null;
+      renderBoard(ctx, board, { gameOver });
+      return;
+    }
+
+    // Tapped a non-adjacent cell -> move the selection
+    const tapDist = Math.abs(a.r - b.r) + Math.abs(a.c - b.c);
+    if (tapDist !== 1) {
+      firstPick = b;
+      renderBoard(ctx, board, { selected: b, gameOver });
+      return;
+    }
+
+    // Tapped an adjacent cell -> attempt swap (classic 2-tap behavior)
+    firstPick = null;
+    await doSwapAndResolve(a, b);
+    return;
+  }
+
+  // -------------------------
+  // Case 2: slide to adjacent cell
+  // -------------------------
+  if (manhattan === 1) {
+    // Slide always acts as a direct swap, ignoring firstPick
+    firstPick = null;
+    await doSwapAndResolve(start, endCell);
+    return;
+  }
+
+  // -------------------------
+  // Case 3: slide farther than 1 cell
+  // Treat it like "just tap the end cell"
+  // -------------------------
+  if (!firstPick) {
+    firstPick = endCell;
+    renderBoard(ctx, board, { selected: endCell, gameOver });
+  } else {
+    firstPick = endCell;
+    renderBoard(ctx, board, { selected: endCell, gameOver });
+  }
+}
+
+// ---- Wire up events ----
+
 // Prefer pointer events (works for mouse + touch without 300ms delay)
-canvas.addEventListener("pointerdown", handlePick);
+canvas.addEventListener("pointerdown", handlePointerDown);
+canvas.addEventListener("pointerup", handlePointerUp);
 
 document.getElementById("clear-data")?.addEventListener("click", () => {
   clearHighScore();
@@ -207,34 +350,18 @@ document.getElementById("restart-btn")?.addEventListener("click", () => {
   score = 0;
   moves = 0;
   firstPick = null;
+  lastSwapDest = null;
+  gameOver = false;
+  dragStart = null;
 
-  // Redraw and resolve
-  renderBoard(ctx, board);
+  // Redraw and resolve initial matches (if any)
+  renderBoard(ctx, board, { gameOver });
   resolveBoard()
     .then(() => console.log("[restart] resolve complete"))
     .catch((e) => console.warn("[restart] resolve failed:", e))
     .finally(() => updateHUD());
 });
 
-// ---- Initial draw (resolve any accidental starting matches) ----
-renderBoard(ctx, board);
-resolveBoard()
-  .then(() => console.log("[init] resolve complete"))
-  .catch((e) => console.warn("[init] resolve failed:", e))
-  .finally(() => updateHUD());
-
-// Register SW (only in production, and only if supported)
-if ("serviceWorker" in navigator) {
-  const base = import.meta.env.BASE_URL || "/";
-  const buildId = (import.meta as any).env?.VITE_BUILD_ID || Date.now().toString();
-  // e.g. /rockswap/service-worker.js?v=abcdef1
-  const swUrl = `${base}service-worker.js?v=${encodeURIComponent(buildId)}`;
-  navigator.serviceWorker.register(swUrl).catch((err) => {
-    console.warn("SW register failed:", err);
-  });
-}
-
-console.log("[RockSwap] main.ts boot", {
-  BASE_URL: (import.meta as any).env?.BASE_URL,
-  VITE_BUILD_ID: (import.meta as any).env?.VITE_BUILD_ID
-});
+// ---- Initial draw ----
+renderBoard(ctx, board, { gameOver });
+updateHUD();

@@ -1,37 +1,68 @@
 // ============================================================
 // File: src/systems/renderer.ts
-// Purpose: Draw the board, selection, and match highlights
-// Strict-mode safe: guards all indexed accesses.
+// Purpose: Draw the RockSwap board, highlights, selection,
+//          special-gem symbols, and an optional Game Over overlay.
 // ============================================================
 
-import { ROCK_COLORS, COUNT_OF_ROCK_TYPES } from "../config";
+import type { Board } from "../core/grid";
+import { baseColor, isPowerGem, isHypercube } from "../core/cell";
+import { ROCK_COLORS } from "../config";
+import type { CellRC } from "../core/match";
 
-export type CellRC = { r: number; c: number };
+// ---------- Helpers ----------
 
-function dims(board: number[][]) {
+function dims(board: Board) {
   const rows = board.length;
   const cols = rows > 0 ? (board[0] ? board[0]!.length : 0) : 0;
   return { rows, cols };
 }
 
-function colorFor(board: number[][], r: number, c: number): string {
+// Choose a color for the gem at (r, c).
+// IMPORTANT: use baseColor(...) so flags (Power/Hypercube) don't
+// shift the color index.
+function colorFor(board: Board, r: number, c: number): string {
   const row = board[r];
   const v = row ? row[c] : undefined;
-  if (typeof v === "number" && v >= 0) {
-    const idx = Math.abs(v) % COUNT_OF_ROCK_TYPES;
-    const color = ROCK_COLORS[idx];
-    return typeof color === "string" ? color : "#888";
+  if (typeof v !== "number" || v < 0) {
+    return "#222"; // empty/background
   }
-  return "#222";
+
+  const idx = baseColor(v);
+  const raw = ROCK_COLORS[idx];
+  return typeof raw === "string" ? raw : "#888";
 }
+
+// Invert an rgba()/rgb() color for star / hypercube glyphs.
+function invertRgba(color: string): string {
+  const nums = color.match(/[\d.]+/g);
+  if (!nums || nums.length < 3) {
+    return "white";
+  }
+
+  const r = 255 - Number(nums[0] || 0);
+  const g = 255 - Number(nums[1] || 0);
+  const b = 255 - Number(nums[2] || 0);
+  const a = nums[3] !== undefined ? Number(nums[3]) : 1;
+
+  const rr = Math.min(255, Math.max(0, Math.round(r)));
+  const gg = Math.min(255, Math.max(0, Math.round(g)));
+  const bb = Math.min(255, Math.max(0, Math.round(b)));
+
+  return `rgba(${rr},${gg},${bb},${a})`;
+}
+
+// ============================================================
+// Main board renderer
+// ============================================================
 
 export function renderBoard(
   ctx: CanvasRenderingContext2D,
-  board: number[][],
+  board: Board,
   opts?: {
     highlight?: CellRC[];
     alpha?: number;
     selected?: CellRC | null;
+    gameOver?: boolean;
   }
 ): void {
   const { rows, cols } = dims(board);
@@ -46,7 +77,9 @@ export function renderBoard(
   const ox = Math.floor((W - cols * cell) / 2);
   const oy = Math.floor((H - rows * cell) / 2);
 
-  // draw cells
+  // ----------------------------
+  // Draw gem colors & borders
+  // ----------------------------
   for (let r = 0; r < rows; r++) {
     const row = board[r];
     if (!row) continue;
@@ -54,22 +87,47 @@ export function renderBoard(
       const x = ox + c * cell;
       const y = oy + r * cell;
 
-      const color = colorFor(board, r, c);
-      ctx.fillStyle = color;
+      const fill = colorFor(board, r, c);
+      ctx.fillStyle = fill;
       ctx.fillRect(x, y, cell, cell);
 
       ctx.strokeStyle = "#111";
       ctx.strokeRect(x, y, cell, cell);
+
+      // ======================================================
+      // SPECIAL GEM OVERLAY (★ Power Gem, ◎ Hypercube)
+      // ======================================================
+      const v = row[c];
+      if (typeof v === "number" && v >= 0) {
+        const baseIdx = baseColor(v);
+        const baseCol = ROCK_COLORS[baseIdx];
+        const baseStr = typeof baseCol === "string" ? baseCol : "#888";
+        const glyphColor = invertRgba(baseStr);
+
+        ctx.fillStyle = glyphColor;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.font = `${Math.floor(cell * 0.6)}px sans-serif`;
+
+        if (isPowerGem(v)) {
+          ctx.fillText("★", x + cell / 2, y + cell / 2);
+        } else if (isHypercube(v)) {
+          ctx.fillText("◎", x + cell / 2, y + cell / 2);
+        }
+      }
+      // ======================================================
     }
   }
 
-  // highlight matches
+  // ----------------------------
+  // Highlight matched cells
+  // ----------------------------
   if (opts && opts.highlight && opts.highlight.length > 0) {
     const alpha = typeof opts.alpha === "number" ? opts.alpha : 1;
     ctx.save();
     ctx.lineWidth = 3;
     ctx.strokeStyle = "rgba(255,255,0,1)";
-    // apply alpha via globalAlpha to ensure strokeStyle is a valid string
+
     const prevAlpha = ctx.globalAlpha;
     ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
 
@@ -88,7 +146,9 @@ export function renderBoard(
     ctx.restore();
   }
 
-  // selected cell outline (if any)
+  // ----------------------------
+  // Draw selected outline
+  // ----------------------------
   if (opts && opts.selected) {
     const r = opts.selected.r;
     const c = opts.selected.c;
@@ -104,9 +164,35 @@ export function renderBoard(
       ctx.restore();
     }
   }
+
+  // ----------------------------
+  // Game Over overlay (if requested)
+  // ----------------------------
+  if (opts && opts.gameOver) {
+    ctx.save();
+    ctx.fillStyle = "rgba(0,0,0,0.6)";
+    ctx.fillRect(0, 0, W, H);
+
+    ctx.fillStyle = "white";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+
+    const titleSize = Math.floor(Math.min(W, H) * 0.12);
+    const msgSize = Math.floor(Math.min(W, H) * 0.06);
+
+    ctx.font = `${titleSize}px sans-serif`;
+    ctx.fillText("NO MOVES – GAME OVER", W / 2, H / 2 - titleSize * 0.3);
+
+    ctx.font = `${msgSize}px sans-serif`;
+    ctx.fillText("Tap Restart to play again", W / 2, H / 2 + msgSize * 0.9);
+
+    ctx.restore();
+  }
 }
 
-// get client coordinates from MouseEvent | PointerEvent | TouchEvent
+// ----------------------------
+// Convert pointer → board cell
+// ----------------------------
 function getClientXY(ev: MouseEvent | PointerEvent | TouchEvent) {
   if ("clientX" in ev && "clientY" in ev) return { x: ev.clientX, y: ev.clientY };
   const te = ev as TouchEvent;
@@ -124,8 +210,12 @@ export function pickCellAt(
 
   const rect = canvas.getBoundingClientRect();
   const { x: cx, y: cy } = getClientXY(ev);
-  const x = cx - rect.left;
-  const y = cy - rect.top;
+
+  // Account for CSS scaling: convert screen pixels to logical canvas coordinates
+  const scaleX = canvas.width / rect.width;
+  const scaleY = canvas.height / rect.height;
+  const x = (cx - rect.left) * scaleX;
+  const y = (cy - rect.top) * scaleY;
 
   const W = canvas.width;
   const H = canvas.height;
